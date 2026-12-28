@@ -1,6 +1,18 @@
 # Stash Interactive Tools
 
-Current features:
+# To Install
+
+- Stash GUI>Settings>Plugins>Available Plugins>Add Source (green button)
+- File the following fields.
+  - Name: StashInteractiveTools
+  - Source URL: https://raw.githubusercontent.com/xtc1337/StashInteractiveTools/refs/heads/next/stash-next.yml
+- Stash GUI>Settings>Plugins>Available Plugins>Tick box for "Stash Interactive Tools (next)">Blue install button (this will install any missing dependencies)
+
+- That's it!
+
+If you run into any issues, you can reach out on https://discuss.eroscripts.com/t/stashapp-stash-vr-enhancements-stashinteractivetools or @xtc on the #funscript-and-handy channel on the Stash discord
+
+# Current features:
 
 - Adds ability to change sync offset
 - Adds ability to change the stroke length
@@ -9,12 +21,12 @@ Current features:
 
 # Multi Funscripts
 
-![img.png](docs/settings.png)
+![img.png](images/settings.png)
 The plugin allows to tag all scripts that are found to have multiple tags. To do this go to the plugins
 settings and set the tag name you would like to use, the default tag is set to `[SIT: Multi-Script]`
 
 Once set go to the `Tasks` screen and press the `tag` tasks
-![img.png](docs/tag.png)
+![img.png](images/tag.png)
 
 Currently, the matching logic is very simple, later support will be added to customize.
 The logic states:
@@ -26,7 +38,7 @@ The logic states:
 - Strip the prefix and remove `()`
   - ie: `Izzy Green 02 - Puerto Rico Creampie Sextape (Less Intense Filler).funscript` and `Izzy Green 02 - Puerto Rico Creampie Sextape (More Intense Filler).funscript`
     Will output `Less Intense Filler` and `More Intense Filler` in the ui
-    ![img.png](docs/multi.png)
+    ![img.png](images/multi.png)
 
 # IVDB.io Support
 

@@ -1,34 +1,97 @@
 name: Release
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Channel to release (next promotes alpha, main promotes next)"
+        required: true
+        type: choice
+        options:
+          - alpha
+          - next
+          - main
+      force:
+        description: "Force a release even if no commits call for one"
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: read # for checkout
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
-    name: Release
+    name: Release ${{ inputs.target }}
     runs-on: ubuntu-latest
     permissions:
       contents: write # to be able to publish a GitHub release
       issues: write # to be able to comment on released issues
       pull-requests: write # to be able to comment on released pull requests
       id-token: write # to enable use of OIDC for npm provenance
+    env:
+      TARGET: ${{ inputs.target }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.target }}
           fetch-depth: 0
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      # Promotions are always merge commits (never squash) so the source branch
+      # stays an ancestor of the target and conventional commits stay visible.
+      - name: Promote
+        if: inputs.target != 'alpha'
+        run: |
+          case "$TARGET" in
+            next) SOURCE=alpha ;;
+            main) SOURCE=next ;;
+          esac
+          git merge --no-ff "origin/$SOURCE" -m "chore: promote $SOURCE to $TARGET"
+          git push origin "HEAD:$TARGET"
+      # semantic-release has no force flag; an empty `release(<bump>)` commit is
+      # picked up by the matching releaseRules in release.config.cjs. It is only
+      # pushed if semantic-release publishes.
+      - name: Force release
+        if: inputs.force != 'none'
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          git commit --allow-empty -m "release($FORCE): forced $FORCE release"
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20.x"
+          node-version: "22.x"
           cache: yarn
       - name: Install dependencies
         run: yarn install --frozen-lockfile --immutable --ignore-scripts
+      # semantic-release takes the branch from GITHUB_REF (the ref the workflow
+      # was dispatched from), not from the checkout; pin it to the target.
       - name: Build
-        run: yarn release
+        run: GITHUB_REF="refs/heads/$TARGET" yarn release
       - name: Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx semantic-release
+        run: GITHUB_REF="refs/heads/$TARGET" npx semantic-release
+      # After a stable release, merge main back down so next/alpha can see the
+      # new tag and keep versioning above it.
+      - name: Back-merge main
+        if: inputs.target == 'main'
+        run: |
+          git fetch origin
+          for BRANCH in next alpha; do
+            git checkout -B "$BRANCH" "origin/$BRANCH"
+            git merge --no-ff origin/main -m "chore: back-merge main into $BRANCH"
+            git push origin "$BRANCH"
+          done

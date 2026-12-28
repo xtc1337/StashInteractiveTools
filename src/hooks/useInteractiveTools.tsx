@@ -1,30 +1,35 @@
-import { Any, GQL } from '../api';
-import {
-  SceneDataFragment,
-  useRunPluginOperationMutation,
-} from '../generated-graphql';
+import { Any, GQL, InteractiveAPI } from '../api';
+import { SceneDataFragment } from '../generated-graphql';
 import { useApolloClient } from '@apollo/client';
 import React, {
   Dispatch,
+  MutableRefObject,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
-import { Script } from '../components';
+import { ScriptEntry } from '../components';
 import {
   AnySITHook,
+  ConnectionState,
+  createDebugConsole,
   deepMerge,
+  dispatchSITEvent,
   enableHandyTokens,
   generateHeatmap,
   getFunscript,
-  isIvdbScene,
+  HapticInterface,
+  InteractiveState,
+  isIvdbTokenUrl,
   replaceHeatMap,
+  SITEvent,
   SITPluginConfig,
   usePatchedInteractiveApi,
+  useResumeInteractive,
 } from '../utils';
-import { Funscript } from 'funscript-utils/lib/types';
+
 import { AnyModifierDef, ModifierPreset } from '../components/modifiers';
 import {
   MODIFICATION_PIPELINE_ID,
@@ -32,6 +37,17 @@ import {
 } from '../components/modifiers/pipeline';
 import { DB, DBSchema, IndexedDBWrapper } from '../utils/db';
 import { DefaultHandyClient } from '../utils/interactive/client';
+import {
+  ButtplugDevice,
+  Funscript,
+  HandyDevice,
+  HapticDevice,
+} from 'ive-connect';
+
+import { useInteractivePipelines } from './useInteractivePipelines';
+import { useInteractivePresets } from './useInteractivePresets';
+import { ScenePaths, ScriptPipeline } from './types';
+import { useInteractiveBackendInit } from './useInteractiveBackend';
 import useInteractive = PluginApi.hooks.useInteractive;
 
 async function applyScriptChanges(url: string, script: Funscript) {
@@ -42,24 +58,22 @@ async function applyScriptChanges(url: string, script: Funscript) {
     src: url,
   };
 }
-export type ScriptPipe = {
-  url: string;
-  script: Funscript;
-};
-export interface ScriptPipeline {
-  apply(pipe: ScriptPipe): Promise<ScriptPipe> | ScriptPipe;
-  readonly name: string;
-}
+
+const logger = createDebugConsole('useInteractiveTools');
 export type InteractiveContext = {
+  hasSetupError: boolean;
   scene: SceneDataFragment;
   currentPaths: ScenePaths;
   defaultPaths: ScenePaths;
-  entries: Script[];
-  onChange: (script: string) => Promise<void>;
+  state: ConnectionState;
+  entries: ScriptEntry[];
+  onChange: (script?: ScriptEntry) => Promise<void>;
   db: IndexedDBWrapper<DBSchema>;
   preset: ModifierPreset | null;
   presets: ModifierPreset[];
   setPreset: (preset: ModifierPreset | null, toDelete?: boolean) => void;
+  device: MutableRefObject<HapticDevice | undefined>;
+  interactiveState: InteractiveState;
   addPipeline<T extends ScriptPipeline>(
     pipeline: T,
     update: true,
@@ -79,6 +93,7 @@ export type InteractiveContext = {
     name: string,
     update: true,
   ): Promise<T | undefined>;
+
   removePipeline(name: string, update?: false | undefined): void;
   removePipeline<T extends ScriptPipeline = ScriptPipeline>(
     name: string,
@@ -96,87 +111,124 @@ const InteractiveToolsContext = React.createContext<InteractiveContext>(
 type Props = React.PropsWithChildren<{
   scene: SceneDataFragment;
 }>;
-type ScenePaths = {
-  blobUrl?: string | null;
-  src?: string | null;
-  heatMap?: string | null;
+
+const DEFAULT_SIT_PLUGIN_CONFIG: SITPluginConfig = {
+  alwaysDefaultToStashSyncOffset: false,
+  handleHandyFileTokens: true,
+  hapticInterface: HapticInterface.HANDY_DEFAULT,
+  disableHapticInterface: false,
+  hapticInterfaceUrl: 'ws://localhost:12345',
 };
-export async function resolveScriptPipeline(
-  initialValue: ScriptPipe,
-  pipelines: ScriptPipeline[],
-) {
-  return pipelines.reduce(
-    (promiseAcc, current) => promiseAcc.then((acc) => current.apply(acc)),
-    Promise.resolve(initialValue),
+
+type HapticDeviceBuilder = (
+  interactive: InteractiveAPI,
+  config: SITPluginConfig,
+) => HapticDevice;
+
+const DEFAULT_CLIENT_BUILDER: HapticDeviceBuilder = (interactive) =>
+  new DefaultHandyClient(
+    interactive._handy,
+    interactive.handyKey,
+    interactive.scriptOffset,
   );
+const clientBuilders: Record<HapticInterface, HapticDeviceBuilder> = {
+  [HapticInterface.HANDY_DEFAULT]: DEFAULT_CLIENT_BUILDER,
+  [HapticInterface.HANDY_FW4]: (i) =>
+    new HandyDevice({
+      applicationId: process.env.HANDY_APPLICATION_ID,
+      connectionKey: i.handyKey,
+    }),
+  [HapticInterface.HANDY_FW4_BLUETOOTH]: (_, config) =>
+    new ButtplugDevice({
+      serverUrl: config.hapticInterfaceUrl,
+    }),
+};
+
+function getInteractiveDevice(
+  interactive: InteractiveAPI,
+  config: SITPluginConfig,
+  device: MutableRefObject<HapticDevice | undefined>,
+): HapticDevice {
+  const hapticInterface =
+    config.hapticInterface || HapticInterface.HANDY_DEFAULT;
+  const builder = clientBuilders[hapticInterface];
+  if (device.current?.id !== hapticInterface) {
+    device.current?.disconnect();
+    console.log('Connecting to', hapticInterface, config);
+    return builder(interactive, config);
+  }
+  return device.current;
 }
 
 export const InteractiveToolsProvider = ({ scene, children }: Props) => {
-  const [entries, setEntries] = useState<Script[]>([]);
+  const [entries, setEntries] = useState<ScriptEntry[]>([]);
 
   const unmodifiedScript = useRef<Funscript>();
-  const [presets, updatePresets] = useState<ModifierPreset[]>([]);
-  const [preset, setPreset] = useState<ModifierPreset | null>(null);
+
   const { data: stashConfig } = GQL.useConfigurationQuery();
 
   const [currentHooks, setHooks] = useState([enableHandyTokens]);
-  const sitPluginConfig = stashConfig?.configuration?.plugins?.[
-    'StashInteractiveTools'
-  ] as SITPluginConfig | undefined;
 
-  const { interactive } = useInteractive();
+  const sitPluginConfig: SITPluginConfig =
+    stashConfig?.configuration?.plugins?.['StashInteractiveTools'] ||
+    DEFAULT_SIT_PLUGIN_CONFIG;
+  const { interactive, state } = useInteractive();
 
-  const device = useRef<DefaultHandyClient>();
-  if (!device.current) {
-    device.current = new DefaultHandyClient(
-      interactive._handy,
-      interactive.handyKey,
-      interactive.scriptOffset,
-    );
-  }
+  const device = useRef<HapticDevice>();
+  device.current = getInteractiveDevice(interactive, sitPluginConfig, device);
 
   const interactiveState = useRef({
     id: '',
     ivdb: false,
+    entry: null as ScriptEntry | null,
     script: null as Funscript | null,
     blobUrl: null as string | null,
-    config: sitPluginConfig || ({} as SITPluginConfig),
+    config: sitPluginConfig,
     device: device.current,
     hooks: currentHooks,
     cache: {} as Record<string, Any>,
   });
+  if (interactiveState.current.id != scene.id) {
+    interactiveState.current.id = scene.id;
+    interactiveState.current.ivdb = false;
+    interactiveState.current.script = null;
+    interactiveState.current.blobUrl = null;
+    interactiveState.current.entry = null;
+  }
 
   interactiveState.current.hooks = currentHooks;
 
-  interactiveState.current.ivdb =
-    (scene.id === interactiveState.current.id &&
-      interactiveState.current.ivdb) ||
-    isIvdbScene(scene);
-  interactiveState.current.config =
-    sitPluginConfig || interactiveState.current.config;
+  interactiveState.current.config = sitPluginConfig;
 
   usePatchedInteractiveApi(interactive, interactiveState);
-
-  const handyKey = interactive.handyKey;
 
   const [currentPaths, setCurrentPaths] = useState<ScenePaths>({
     blobUrl: scene.paths.funscript || '',
     src: scene.paths.funscript || '',
     heatMap: scene.paths.interactive_heatmap,
   });
+
+  //useSubscribeToSceneUpdates(currentPaths);
+
+  const currentPathsRef = useRef(currentPaths);
+  currentPathsRef.current = currentPaths;
+  const updateScriptRef = useRef<
+    ((script?: Funscript | null) => Promise<ScenePaths | undefined>) | null
+  >(null);
   const client = useApolloClient();
 
   const hasInitialized = useRef(false);
-  const [pipelines, setPipelines] = useState<ScriptPipeline[]>(() => [
-    new ModificationPipeline(),
-  ]);
 
-  const getPipeline = useCallback(
-    <T extends ScriptPipeline = ScriptPipeline>(name: string) => {
-      return pipelines.find((p) => p.name === name) as T | undefined;
-    },
-    [pipelines],
-  );
+  const [hasSetupError, setHasSetupError] = useState(false);
+  const onPipelineChanged = useCallback(async () => {
+    await updateScriptRef.current?.();
+  }, []);
+
+  const { pipelines, getPipeline, addPipeline, removePipeline, runPipeline } =
+    useInteractivePipelines({
+      onPipelineChanged,
+    });
+  const { preset, presets, updatePresets, setPreset } = useInteractivePresets();
 
   const [defaultPaths] = useState<ScenePaths>({
     blobUrl: scene.paths.funscript,
@@ -184,33 +236,31 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
     heatMap: scene.paths.interactive_heatmap,
   });
 
-  const [findScripts, { data }] = useRunPluginOperationMutation<{
-    scripts: Script[];
-  }>();
+  const [initializeScene, initializeResults] = useInteractiveBackendInit(
+    scene.id,
+  );
 
   const runScriptPipeline = useCallback(
     async (script: Funscript | null, updatedUrl?: string) => {
+      const url = updatedUrl || currentPathsRef.current.src || '';
+
+      if (!script) {
+        return;
+      }
+
       let changes: { blobUrl: string; src: string };
 
-      const url = updatedUrl || currentPaths.src || '';
       if (interactiveState.current.ivdb) {
         changes = {
           blobUrl: url,
           src: url,
         };
-      } else if (script) {
-        const pipe = await resolveScriptPipeline(
-          {
-            url,
-            script,
-          },
-          pipelines,
-        );
-
-        changes = await applyScriptChanges(url, pipe.script);
       } else {
-        return;
+        const pipe = await runPipeline(script, url);
+        changes = await applyScriptChanges(url, pipe.script);
+        interactiveState.current.script = pipe.script;
       }
+
       const heatMap = await generateHeatmap(changes.blobUrl);
       const newPaths = {
         ...changes,
@@ -220,7 +270,9 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
       if (newPaths.heatMap) {
         replaceHeatMap(newPaths.heatMap);
       }
+
       interactiveState.current.blobUrl = newPaths.blobUrl;
+
       client.writeQuery({
         query: GQL.FindSceneDocument,
         data: {
@@ -240,7 +292,7 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
       setCurrentPaths(newPaths);
       return newPaths;
     },
-    [currentPaths, pipelines, client, scene],
+    [client, runPipeline, scene],
   );
 
   const updateScript = useCallback(
@@ -252,25 +304,7 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
     },
     [runScriptPipeline],
   );
-  const addPipeline = useCallback(
-    async (pipeline: ScriptPipeline, update?: boolean) => {
-      setPipelines((p) => [...p, pipeline]);
-      if (update) {
-        await updateScript();
-      }
-      return;
-    },
-    [setPipelines, updateScript],
-  );
-  const removePipeline = useCallback(
-    async <T extends ScriptPipeline = ScriptPipeline>(name: string) => {
-      const pipeline = pipelines.find((p) => p.name === name);
-      setPipelines((p) => p.filter((p) => p.name !== name));
-      await updateScript();
-      return pipeline as T | undefined;
-    },
-    [pipelines, updateScript],
-  );
+  updateScriptRef.current = updateScript;
 
   const updateModifiers = useCallback(
     (modifiers: AnyModifierDef[]) => {
@@ -281,14 +315,34 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
     [getPipeline, updateScript],
   );
   const onChange = useCallback(
-    async (url: string) => {
-      const scriptUrl = currentPaths.src !== url ? url : currentPaths.src;
+    async (scriptEntry?: ScriptEntry) => {
+      const scriptUrl = String(scriptEntry?.path ?? currentPaths.src);
+
       const script = await getFunscript(scriptUrl);
+
       unmodifiedScript.current = script;
+
+      interactiveState.current.blobUrl = null;
+      interactiveState.current.ivdb = isIvdbTokenUrl(scriptUrl);
       interactiveState.current.script = script;
+
+      setEntries((items) => {
+        const entry = items.find((e) => e.path === scriptUrl) || null;
+        if (!entry) return items;
+        const isDefault = scriptEntry?.isDefault ?? entry.isDefault;
+        interactiveState.current.entry = {
+          ...entry,
+          isDefault,
+        };
+        return items.map((e, index) => ({
+          ...e,
+          isDefault:
+            e.id === entry.id ? isDefault : isDefault ? false : index == 0,
+        }));
+      });
       await runScriptPipeline(script, scriptUrl);
     },
-    [currentPaths, runScriptPipeline],
+    [currentPaths, runScriptPipeline, setEntries],
   );
 
   useEffect(() => {
@@ -296,37 +350,21 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
     if (!ivdb && scene.paths.interactive_heatmap) {
       replaceHeatMap(scene.paths.interactive_heatmap);
     }
-    if (scene.paths.funscript && !unmodifiedScript.current && !ivdb) {
-      const script = getFunscript(scene.paths.funscript);
-      script.then((s) => {
-        interactiveState.current.script = s;
-        unmodifiedScript.current = s;
-        return updateScript(s);
-      });
-    }
   }, [scene, updateScript]);
 
   const id = scene.id;
   useEffect(() => {
     unmodifiedScript.current = undefined;
-    findScripts({
-      variables: {
-        plugin_id: 'StashInteractiveTools',
-        args: {
-          mode: 'init',
-          scene_id: id,
-          origin: window.location.origin,
-          handy_token: handyKey,
-        },
-      },
-    }).catch(console.error);
-  }, [findScripts, id, handyKey]);
+    initializeScene().catch(console.error);
+  }, [initializeScene, id]);
 
   useEffect(() => {
-    const scripts = data?.runPluginOperation?.scripts ?? [];
+    const {
+      data: { scripts } = { scripts: undefined },
+      loading,
+      called,
+    } = initializeResults || {};
 
-    const shouldUseIVDB =
-      interactiveState.current.ivdb && interactiveState.current.id !== id;
     function setup() {
       DB.getAll('presets').then((records) => {
         updatePresets(records);
@@ -337,51 +375,40 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
       setup();
     }
 
-    if (shouldUseIVDB && scripts.length == 1) {
-      interactiveState.current.id = id;
-
-      runScriptPipeline(null, scripts[0].path).catch(console.error);
-    } else {
-      setEntries(scripts);
-    }
-  }, [data, runScriptPipeline, id]);
-
-  const savePresetInternal = useCallback(
-    (updatedPreset: ModifierPreset | null, toDelete = false) => {
-      setPreset(toDelete ? null : updatedPreset);
-      if (updatedPreset) {
-        const commitChanges = () => {
-          updatePresets((savedPresets) => {
-            const presetIndex = savedPresets.findIndex(
-              (p) => p.id === updatedPreset.id,
-            );
-
-            if (toDelete) {
-              if (presetIndex !== -1) {
-                savedPresets.splice(presetIndex, 1);
-              }
-              return [...savedPresets];
-            } else if (presetIndex !== -1) {
-              savedPresets[presetIndex] = updatedPreset;
-            } else {
-              savedPresets.push(updatedPreset);
-            }
-
-            return [...savedPresets];
-          });
-        };
-        if (toDelete && updatedPreset.id) {
-          DB.delete('presets', updatedPreset.id).then(commitChanges);
-        } else {
-          commitChanges();
-        }
+    if (!scripts) {
+      if (called && !loading) {
+        dispatchSITEvent(SITEvent.INCORRECT_SETUP);
+        setHasSetupError(true);
       }
-    },
-    [setPreset, updatePresets],
-  );
+      return;
+    }
 
+    if (scripts.length && !interactiveState.current.script) {
+      logger.debug('Interactive tools initialized', { scripts });
+      setEntries(scripts);
+      interactiveState.current.id = id;
+      interactiveState.current.ivdb = false;
+      interactiveState.current.script = null;
+      interactiveState.current.blobUrl = null;
+      onChange(scripts[0]).catch(console.error);
+    }
+    // if (scripts.length && entries != scripts) {
+
+    //}
+  }, [initializeResults, runScriptPipeline, id, onChange, updatePresets]);
+
+  useResumeInteractive(interactive, interactiveState);
+  useEffect(() => {
+    logger.debug('Connection status updated', { state });
+    dispatchSITEvent(SITEvent.CONNECTION_STATUS_UPDATED, {
+      state,
+    });
+  }, [state]);
+
+  const isDefault = interactiveState.current.entry?.isDefault ?? true;
   const contextValue = useMemo(
     () => ({
+      state,
       entries,
       onChange,
       currentPaths,
@@ -393,14 +420,18 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
       removePipeline,
       preset,
       presets,
-      setPreset: savePresetInternal,
-
+      setPreset,
+      device: device,
       getPipeline,
       updateScript,
       updateModifiers,
+      interactiveState,
       setHooks,
+      hasSetupError,
+      isDefault,
     }),
     [
+      state,
       entries,
       onChange,
       currentPaths,
@@ -413,9 +444,11 @@ export const InteractiveToolsProvider = ({ scene, children }: Props) => {
       updateScript,
       preset,
       updateModifiers,
-      savePresetInternal,
+      setPreset,
       presets,
       setHooks,
+      hasSetupError,
+      isDefault,
     ],
   );
   return (

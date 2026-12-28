@@ -10,6 +10,7 @@ import subprocess
 import re
 from pathlib import Path
 from inspect import stack
+import traceback
 
 
 
@@ -112,7 +113,18 @@ def ensure_requirements(*deps: str):
 def run(c:'Config'):
     global config
     config = c
-    ensure_requirements("stashapp-tools==0.2.58","PIL:pillow")
+    try:
+        ensure_requirements("stashapp-tools==0.2.58","PIL:pillow","peewee==4.0.2","pydantic==2.12.5")
+
+    except Exception as e:
+        config.log.exit({'installed':False,'error':f"Error importing stashapi.log: {e}"})
+    try:
+        c.get_task('migrate').run(c)
+    except Exception as e:
+        error = traceback.format_exc()
+        config.log.exit({'installed':False,'error':f"Error running migration: {error}"})
+    config.log.exit({'installed':True})
+
 
 
 

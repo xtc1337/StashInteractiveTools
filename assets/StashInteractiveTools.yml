@@ -5,6 +5,7 @@ url: https://github.com/xtc1337/StashInteractiveTools/
 exec:
   - python
   - '{pluginDir}/StashInteractiveTools.py'
+errLog: trace
 interface: raw
 ui:
   css:
@@ -20,6 +21,15 @@ ui:
       - 'blob:'
       - 'https://scripts01.handyfeeling.com'
 settings:
+  disableHapticInterface:
+    type: BOOLEAN
+    displayName: Disable the use of the Haptic Interface
+  backupOnScenesDelete:
+    type: BOOLEAN
+    displayName: Backup scripts on stash scene delete (UI only)
+  hapticInterface:
+    type: STRING
+    displayName: Choose Haptic Interface to use
   enable_tagging:
     displayName: Enable Tagging Support
     type: BOOLEAN
@@ -52,15 +62,14 @@ settings:
   remapReplaceZero:
     displayName: Change 0 to 1 for speed on funscripts so the map displays (Warning! Uses direct SQL - Backup!)
     type: BOOLEAN
+  hapticInterfaceUrl:
+    displayName: URL to use for the Haptic Interface
+    type: STRING
 tasks:
   - name: 'Install'
-    description: Install all dependencies
+    description: Install all dependencies & Run migrations
     defaultArgs:
       mode: install
-  - name: 'init'
-    description: Build information about interactive scene
-    defaultArgs:
-      mode: init
   - name: 'tag'
     description: Apply Tag
     defaultArgs:

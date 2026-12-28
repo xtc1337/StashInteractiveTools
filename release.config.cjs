@@ -14,9 +14,14 @@ module.exports = {
       {
         preset: 'conventionalcommits',
         releaseRules: [
+          { type: 'build', release: 'patch' },
           { type: 'docs', scope: 'README', release: 'patch' },
           { type: 'refactor', release: 'patch' },
           { type: 'style', release: 'patch' },
+          // forced releases from the release workflow
+          { type: 'release', scope: 'patch', release: 'patch' },
+          { type: 'release', scope: 'minor', release: 'minor' },
+          { type: 'release', scope: 'major', release: 'major' },
         ],
       },
     ],
@@ -43,7 +48,7 @@ module.exports = {
     ['./release.plugin.js'],
 
     [
-      '@semantic-release/github',
+      './github.plugin.mjs',
       {
         assets: [{ path: './dist/StashInteractiveTools-*.zip' }],
       },

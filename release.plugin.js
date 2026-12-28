@@ -7,11 +7,20 @@ const {
   unlinkSync,
 } = require('fs-extra');
 const { createHash } = require('crypto');
+const STASH_FILES = {
+  main: ['stash.yml'],
+  next: ['stash-next.yml'],
+  alpha: ['stash-alpha.yml'],
+};
 
 const CONFIGS = {
   '@semantic-release/changelog': {
-    next: false,
-    alpha: false,
+    next: {
+      changelogFile: './CHANGELOG-next.md',
+    },
+    alpha: {
+      changelogFile: './CHANGELOG-alpha.md',
+    },
   },
   '@semantic-release/git': {
     common: {
@@ -22,10 +31,10 @@ const CONFIGS = {
       assets: ['./stash.yml', './CHANGELOG.md'],
     },
     next: {
-      assets: ['./stash-next.yml'],
+      assets: ['./stash-next.yml', './CHANGELOG-next.md'],
     },
     alpha: {
-      assets: ['./stash-alpha.yml'],
+      assets: ['./stash-alpha.yml', './CHANGELOG-alpha.md'],
     },
   },
 };
@@ -52,7 +61,7 @@ function wrapPlugin(name) {
       logger.info(`invoking ${name}->${methodName} method`);
       config = {
         ...config,
-        ...CONFIGS[methodName]?.common,
+        ...CONFIGS[name]?.common,
         ...branchConfig,
       };
       await defaultMethod.apply(plugin, [config, context]);
@@ -98,8 +107,7 @@ async function getFileSha256(filePath) {
 const zipPlugin = {
   prepare: async (pluginConfig, context) => {
     const { cwd, nextRelease, options, logger } = context;
-    const stashFiles =
-      context.branch.name === 'main' ? ['stash.yml'] : ['stash-next.yml'];
+    const stashFiles = STASH_FILES[context.branch.name];
 
     const zipFile = path.resolve(cwd, 'dist', 'StashInteractiveTools.zip');
 
@@ -131,8 +139,9 @@ const zipPlugin = {
     };
 
     logger.info(
-      `Updated stash.yml \nversion:${stashContents.version}\npath:${downloadUrl}\n${stashContents.sha256}`,
+      `Updated ${stashFiles} \nversion:${stashContents.version}\npath:${downloadUrl}\n${stashContents.sha256}`,
     );
+
     if (!options.dryRun) {
       await Promise.all(
         stashFiles.map(async (stashFile) => {
@@ -142,14 +151,12 @@ const zipPlugin = {
           );
         }),
       );
-    } else {
-      logger.info();
     }
   },
 };
 
 const BASE_DOWNLOAD_URL =
-  'https://github.com/blackx69/StashInteractiveTools/releases/download/';
+  'https://github.com/xtc1337/StashInteractiveTools/releases/download/';
 module.exports = {
   verifyConditions: async (pluginConfig, context) => {
     await changelogPlugin.verifyConditions(pluginConfig, context);

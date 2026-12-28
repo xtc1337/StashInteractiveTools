@@ -14,14 +14,44 @@ import {
   SITHookPayload,
   SITHookPayloadReturn,
 } from './interactive';
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { DEFAULT_PATCHES } from './interactive/patches';
+import { InteractiveClient } from './interactive/client-provider';
+import { DeviceSettings } from 'ive-connect';
 
 const DEFAULT_SHOULD_PATCH_CHECKER = <M extends PatchableMethodName>(
   method: PatchedMethod<M>,
 ) => method._patched;
 
 const LOGGERS: Record<string, ReturnType<typeof createDebugConsole>> = {};
+
+function wrapDisabledCheck<M extends PatchableMethodName>(
+  ctx: PatchContext<M>,
+  method: PatchedMethod<M>,
+) {
+  const disabled = (ctx: PatchContext<M>) => {
+    const {
+      logger,
+      name,
+      state: {
+        current: { config },
+      },
+    } = ctx;
+    logger.debug('checking if disabled');
+    if (config.disableHapticInterface) {
+      logger.debug(`(${name}) method disabled`);
+      return true;
+    }
+    return false;
+  };
+
+  const proxy = ((...args: unknown[]) => {
+    if (disabled(ctx)) return;
+    return args.length ? method(...args) : method();
+  }) as PatchedMethod<M>;
+  proxy._patched = true;
+  return proxy;
+}
 export const patchMethod = <M extends PatchableMethodName>(
   ctx: InteractiveContext,
 
@@ -73,11 +103,11 @@ export const patchMethod = <M extends PatchableMethodName>(
         enumerable: true,
       });
     },
-    value: (method: PatchedMethod<M>) => {
+    value: function (method: PatchedMethod<M>) {
       logger.log('patching value...');
       method._patched = true;
       Object.defineProperty(ctx.api, methodName, {
-        value: method,
+        value: wrapDisabledCheck(this, method),
         writable: true,
         configurable: true,
         enumerable: true,
@@ -86,15 +116,6 @@ export const patchMethod = <M extends PatchableMethodName>(
   };
   logger.log('attempting to patch...');
   patcher.patch(patchContext, dispatcher);
-
-  /* const patchedMethod = as PatchedMethod<M>;
-
-  const patched = patchedMethod.bind(ctx.api);
-  patched._patched = true;
-
-  (ctx.api as Any)[methodName] = patched;
-
-  */
 };
 
 export function usePatchedInteractiveApi(
@@ -143,4 +164,33 @@ export function usePatchedInteractiveApi(
   DEFAULT_PATCHES.forEach((patcher) => {
     patchMethod(ctx.current, patcher, dispatchHooks);
   });
+}
+
+const logger = createDebugConsole('interactive-api-patcher');
+export function useResumeInteractive(
+  api: InteractiveAPI,
+  state: InteractiveState,
+) {
+  const client = api as InteractiveClient;
+  const { device } = state.current;
+
+  useEffect(() => {
+    if (client.deferred) {
+      client
+        .resume('configure', async (m) => {
+          logger.debug('configure resuming');
+
+          const config = m.args[0] as Partial<DeviceSettings>;
+          if (config.connectionKey) {
+            client.handyKey = String(config.connectionKey);
+          }
+          logger.debug('connecting to device for configure');
+          await device.updateConfig(config);
+          setTimeout(() => m._resolve(), 1000);
+        })
+        .finally(() => {
+          logger.debug('configure resumed');
+        });
+    }
+  }, [client, device]);
 }
