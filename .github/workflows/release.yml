@@ -76,12 +76,14 @@ jobs:
           cache: yarn
       - name: Install dependencies
         run: yarn install --frozen-lockfile --immutable --ignore-scripts
+      # semantic-release takes the branch from GITHUB_REF (the ref the workflow
+      # was dispatched from), not from the checkout; pin it to the target.
       - name: Build
-        run: yarn release
+        run: GITHUB_REF="refs/heads/$TARGET" yarn release
       - name: Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx semantic-release
+        run: GITHUB_REF="refs/heads/$TARGET" npx semantic-release
       # After a stable release, merge main back down so next/alpha can see the
       # new tag and keep versioning above it.
       - name: Back-merge main
