@@ -12,47 +12,80 @@ import fs from 'fs';
 import path from 'path';
 import strip from '@rollup/plugin-strip';
 import semanticRelease from 'semantic-release';
+import releaseConfig from './release.config.cjs';
 import replace from '@rollup/plugin-replace';
 import YAML from 'yaml';
-
+import debug from 'debug';
 import 'dotenv/config';
 import { Writable } from 'stream';
 
-const ASSETS_TO_OMIT = ['payload.json'];
-const META_FILE_PATH = 'dist/StashInteractiveTools.yml';
+debug.enable('semantic-release:*');
+
+const ASSETS_TO_OMIT = [
+  'payload.json',
+  'stash_interactive_tools.db',
+  '__pycache__',
+];
+const META_FILE_PATH = path.resolve('./dist/StashInteractiveTools.yml');
 const nullWriteStream = new Writable({
   write(chunk, encoding, callback) {
     // Do nothing with the chunk
     callback();
   },
 });
+const MANIFEST_ERROR_LOG = {
+  main: 'info',
+  next: 'trace',
+  alpha: 'trace',
+};
 
 function updateMetadataVersionPlugin() {
   return {
     name: 'update-metadata-version-plugin',
-    async buildEnd() {
-      const results = await semanticRelease(
-        { dryRun: true },
-        {
-          stdout: nullWriteStream,
-          error: nullWriteStream,
-        },
-      );
-      if (!results) {
-        console.log('Skipping updating dist/StashInteractiveTools.yml');
-        return;
-      }
-      console.log(
-        `Updating StashInteractiveTools.yml -> ${results.nextRelease.version}`,
-      );
+    generateBundle: {
+      sequential: true,
+      order: 'pre',
+      handler: async (_, bundle) => {
+        const results = await semanticRelease(
+          {
+            debug: true,
+            dryRun: true,
 
-      fs.writeFileSync(
-        META_FILE_PATH,
-        YAML.stringify({
+            // share branches and release rules with release.config.cjs so the
+            // stamped version always matches what semantic-release publishes
+            branches: releaseConfig.branches,
+            plugins: releaseConfig.plugins.filter(
+              ([name]) => name === '@semantic-release/commit-analyzer',
+            ),
+          },
+          {
+            stdout: process.stdout,
+            error: process.stderr,
+          },
+        );
+        if (!results) {
+          console.log(`Skipping updating ${META_FILE_PATH}`);
+          return;
+        }
+        console.log(
+          `Updating ${META_FILE_PATH} -> ${results.nextRelease.version}`,
+        );
+
+        const value = {
           ...YAML.parse(fs.readFileSync(META_FILE_PATH, 'utf8')),
+          errLog: MANIFEST_ERROR_LOG[results.nextRelease.channel],
           version: results.nextRelease.version,
-        }),
-      );
+        };
+        for (const [fileName, chunkOrAsset] of Object.entries(bundle)) {
+          if (
+            chunkOrAsset.type === 'asset' &&
+            fileName === 'StashInteractiveTools.yml'
+          ) {
+            chunkOrAsset.source = YAML.stringify(value);
+          }
+        }
+        // fs.writeFileSync(META_FILE_PATH, YAML.stringify(value));
+      },
     },
   };
 }
@@ -71,6 +104,7 @@ function emitAssetsPlugin(assetsDir) {
           if (entry.isDirectory()) {
             walk(fullPath);
           } else {
+            this.addWatchFile(fullPath);
             const relativePath = path.relative(assetsDir, fullPath);
             this.emitFile({
               type: 'asset',
@@ -87,6 +121,15 @@ function emitAssetsPlugin(assetsDir) {
 }
 
 const prod = process.env.NODE_ENV === 'production';
+
+const OMITS = [
+  'payload.json',
+  'stash_interactive_tools.db',
+  '**/__pycache__',
+  '**.pyc',
+];
+const TO_COPY = ['assets', 'assets/tasks', 'assets/tasks/migrations'];
+
 const plugins = [
   peerDepsExternal(),
   resolve({
@@ -99,13 +142,33 @@ const plugins = [
   copy({
     targets: [
       {
-        src: ['assets/**', '!assets/payload.json', '!assets/tasks'],
+        src: [
+          'assets/**',
+          '!assets/payload.json',
+          '!assets/stash_interactive_tools.db',
+          '!assets/tasks',
+          '!assets/migrations',
+          '!assets/**/__pycache__',
+          '!assets/**/*.pyc',
+        ],
 
         dest: 'dist/',
       },
       {
-        src: ['assets/tasks/**'],
+        src: [
+          'assets/tasks/**',
+          '!assets/tasks/**/__pycache__',
+          '!assets/tasks/**/*.pyc',
+        ],
         dest: 'dist/tasks',
+      },
+      {
+        src: [
+          'assets/migrations/**',
+          '!assets/migrations/**/__pycache__',
+          '!assets/migrations/**/*.pyc',
+        ],
+        dest: 'dist/migrations',
       },
     ],
   }),
@@ -116,6 +179,9 @@ const plugins = [
   emitAssetsPlugin('assets'),
   replace({
     preventAssignment: true,
+    'process.env.HANDY_APPLICATION_ID': JSON.stringify(
+      process.env.HANDY_APPLICATION_ID,
+    ),
     'process.env.NODE_ENV': JSON.stringify(
       process.env.NODE_ENV || 'development',
     ),
@@ -129,10 +195,14 @@ if (prod) {
   plugins.push(strip({}));
 }
 
+/**
+ * @type {import('rollup').RollupOptions[]}
+ */
 export default [
   {
     input: 'src/index.tsx',
     cache: prod,
+
     output: [
       {
         banner: `(function StashInteractiveTools_init(w){
@@ -152,7 +222,8 @@ export default [
            '@apollo/client':window.PluginApi.libraries.Apollo,           
            '@fortawesome/free-regular-svg-icons':window.PluginApi.libraries.FontAwesomeRegular,
            '@fortawesome/free-solid-svg-icons':window.PluginApi.libraries.FontAwesomeSolid,
-           
+           '@fortawesome/free-brands-svg-icons':window.PluginApi.libraries.FontAwesomeBrands,
+           '@fortawesome/react-fontawesome':window.PluginApi.libraries.ReactFontAwesome,
           }[name];
         }`,
         //file: packageJson.main,
@@ -179,6 +250,8 @@ export default [
       '@apollo/client',
       '@fortawesome/free-regular-svg-icons',
       '@fortawesome/free-solid-svg-icons',
+      '@fortawesome/free-brands-svg-icons',
+      '@fortawesome/react-fontawesome',
     ],
   },
 ];

@@ -1,8 +1,20 @@
 import { Any, InteractiveAPI } from '../../api';
 import { MutableRefObject } from 'react';
 import { createDebugConsole } from '../common';
-import { Funscript } from 'funscript-utils/lib/types';
-import { HapticDevice } from 'ive-connect';
+
+import { Funscript, HapticDevice } from 'ive-connect';
+import { ScriptEntry } from '../../components';
+
+export enum ConnectionState {
+  Missing,
+  Disconnected,
+  Error,
+  Connecting,
+  Syncing,
+  Uploading,
+  Ready,
+  Disabled,
+}
 
 export enum SITHookEvent {
   RESOLVE_FUNSCRIPT_PATH = 'resolve.funscript.path',
@@ -39,9 +51,17 @@ export type SITHook<T extends SITHookEvent> = {
 };
 export type AnySITHook = SITHook<SITHookEvent>;
 
+export enum HapticInterface {
+  HANDY_DEFAULT = 'default',
+  HANDY_FW4 = 'handy',
+  HANDY_FW4_BLUETOOTH = 'buttplug',
+}
 export type SITPluginConfig = {
   alwaysDefaultToStashSyncOffset: boolean;
   handleHandyFileTokens: boolean;
+  hapticInterface: HapticInterface;
+  disableHapticInterface: boolean;
+  hapticInterfaceUrl: string;
 };
 export type InteractiveState = MutableRefObject<{
   id: string;
@@ -50,6 +70,7 @@ export type InteractiveState = MutableRefObject<{
   blobUrl: string | null;
   hooks: AnySITHook[];
   device: HapticDevice;
+  entry: ScriptEntry | null;
 
   config: SITPluginConfig;
 }>;
@@ -86,6 +107,16 @@ export type MethodPatcher<M extends PatchableMethodName> = {
   patch: MethodPatch<M>;
 };
 
+export type InteractiveAPIDeferredMethod<M extends PatchableMethodName> = {
+  _resolve: () => Promise<void>;
+  _reject: () => void;
+  args: Parameters<InteractiveAPI[M]>;
+};
+export type DeferredInteractiveAPI<M extends PatchableMethodName> =
+  InteractiveAPI & {
+    [K in `__${M}`]: InteractiveAPIDeferredMethod<M>;
+  };
+
 export const withPatcher = <M extends PatchableMethodName>(
   name: M,
   patch: MethodPatch<M>,
@@ -111,3 +142,43 @@ type NonPrefixedKeys<T> = {
 export type PatchableMethodName =
   | FunctionPropertyNames<InteractiveAPI>
   | NonPrefixedKeys<InteractiveAPI>;
+
+export enum SITEvent {
+  CONNECTION_STATUS_UPDATED = 'connectionStatusUpdated',
+  INCORRECT_SETUP = 'incorrectSetup',
+}
+export type StashEventDetail<
+  Event extends SITEvent,
+  HasData extends boolean = false,
+  T = unknown,
+> = {
+  event: Event;
+} & (HasData extends true ? { data: T } : unknown);
+
+export type StashCustomEvent<T> = CustomEvent<T>;
+export type SITConnectionStatusUpdatedEvent = StashCustomEvent<
+  StashEventDetail<
+    SITEvent.CONNECTION_STATUS_UPDATED,
+    true,
+    {
+      state: ConnectionState;
+    }
+  >
+>;
+export type SITIncorrectSetupEvent = StashCustomEvent<
+  StashEventDetail<SITEvent.INCORRECT_SETUP, false>
+>;
+
+export type SITEventsToDispatch = {
+  [SITEvent.CONNECTION_STATUS_UPDATED]: SITConnectionStatusUpdatedEvent;
+  [SITEvent.INCORRECT_SETUP]: SITIncorrectSetupEvent;
+};
+
+export type SITEvents = SITEventsToDispatch[keyof SITEventsToDispatch];
+
+type DetailData<T> = T extends { data?: infer D } ? D : never;
+
+export type SITEventData<E extends SITEvent> = Exclude<
+  DetailData<SITEventsToDispatch[E]['detail']>,
+  undefined | never
+>;
